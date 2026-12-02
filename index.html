@@ -145,7 +145,7 @@ svg{display:block}
 /* composer */
 #composer{max-width:760px;width:100%;margin:0 auto;padding:6px 16px;padding-bottom:max(12px,env(safe-area-inset-bottom,0px))}
 .box{background:var(--panel);border:1px solid var(--line);border-radius:26px;padding:10px 12px 8px}
-.box:focus-within{border-color:#3a3a4a}
+.box:focus-within{border-color:var(--line)}
 #att{display:flex;gap:8px;flex-wrap:wrap;padding:4px 4px 6px}
 .ap{position:relative}
 .ap img{width:84px;height:84px;object-fit:cover;border-radius:16px;display:block}
@@ -999,7 +999,7 @@ https://github.com/highlightjs/highlight.js/issues/2277`),R=s,N=g),p===void 0&&(
     var headers = { 'Content-Type': 'application/json' };
     if (hasKey(a.prov)) headers.Authorization = 'Bearer ' + S.keys[a.prov].trim();
     if (a.prov === 'openrouter') { headers['HTTP-Referer'] = location.origin; headers['X-Title'] = 'Niki'; }
-    var res = await fetch(a.prov === 'custom' ? S.prefs.customUrl : PROV[a.prov].url, { method: 'POST', signal: signal, headers: headers, body: JSON.stringify({ model: a.model, messages: msgs, stream: true }) });
+    var res = await fetch(a.prov === 'custom' ? S.prefs.customUrl : PROV[a.prov].url, { method: 'POST', signal: signal, headers: headers, body: JSON.stringify(Object.assign({ model: a.model, messages: msgs, stream: true }, a.prov === 'groq' && /gpt-oss/.test(a.model) ? { reasoning_effort: (S.modes.build || S.modes.think || S.modes.deep) ? 'medium' : 'low' } : {})) });
     if (!res.ok) throw await httpErr(res);
     var all = '';
     for await (var d of sse(res)) {
@@ -1053,8 +1053,10 @@ https://github.com/highlightjs/highlight.js/issues/2277`),R=s,N=g),p===void 0&&(
     function unwrap(box) { var f = document.createDocumentFragment(); while (box.firstChild) f.appendChild(box.firstChild); return f; }
     var lastMath = 0;
     function onDelta(t) {
-      text = t;
-      if (thoughtBuf && !thEl) { thEl = thinkNode('', 0, true); node.insertBefore(thEl, md); }
+      text = t; bump();
+      if (thoughtBuf && !thStart) thStart = Date.now();
+      if (text && thStart && !thEnd) thEnd = Date.now();
+      if (thoughtBuf && !thEl && heavyNow()) { thEl = thinkNode('', 0, true); node.insertBefore(thEl, md); }
       if (thEl) { var tx = thEl.querySelector('.tx'); tx.textContent = thoughtBuf; if (!text) tx.scrollTop = tx.scrollHeight; }
     }
     // typewriter: text arrives in bursts, so reveal it at an even pace that speeds up when we fall behind
@@ -1073,24 +1075,34 @@ https://github.com/highlightjs/highlight.js/issues/2277`),R=s,N=g),p===void 0&&(
     if (!attempts.length) {
       lastErr = new Error(needMedia ? 'Photos, PDFs and videos need a Gemini key. Add one in Settings.' : 'Add an AI key in Settings first.');
     }
+    var actrl = null, idleT = 0, idleMs = 12000, timedOut = false, thStart = 0, thEnd = 0;
+    function bump() { clearTimeout(idleT); idleT = setTimeout(function () { timedOut = true; if (actrl) actrl.abort(); }, idleMs); }
+    function heavyNow() { return S.modes.build || S.modes.think || S.modes.deep; }
     for (var i = 0; i < attempts.length && !done; i++) {
       var a = attempts[i];
       try {
-        text = '';
-        var out = a.prov === 'gemini' ? await viaGemini(a.model, hist, sys, onDelta, ctrl.signal) : await viaCompat(a, hist, sys, onDelta, ctrl.signal);
+        text = ''; thoughtBuf = ''; thStart = 0; thEnd = 0; shown = 0; painted = -1;
+        if (thEl) { thEl.remove(); thEl = null; }
+        actrl = new AbortController(); timedOut = false;
+        var fwd = function () { actrl.abort(); }; ctrl.signal.addEventListener('abort', fwd);
+        idleMs = heavyNow() ? 30000 : 9000; bump();
+        var out;
+        try { out = a.prov === 'gemini' ? await viaGemini(a.model, hist, sys, onDelta, actrl.signal) : await viaCompat(a, hist, sys, onDelta, actrl.signal); }
+        catch (e2) { if (timedOut && !ctrl.signal.aborted) { var te = new Error('This model took too long.'); te.status = 408; throw te; } throw e2; }
+        finally { clearTimeout(idleT); ctrl.signal.removeEventListener('abort', fwd); }
         text = out; done = true; lastErr = null;
         if (!text.trim()) { done = false; lastErr = new Error('The answer came back empty.'); statusTx.textContent = 'Empty answer, trying another model…'; }
       } catch (e) {
         if (ctrl.signal.aborted) { lastErr = null; done = true; break; }
         lastErr = e;
-        if (i < attempts.length - 1) { statusTx.textContent = (e.status === 429 || e.status === 503 ? 'Busy right now, trying another model…' : 'Trying another model…'); await sleep(350); }
+        if (i < attempts.length - 1) { statusTx.textContent = (e.status === 429 || e.status === 503 ? 'Busy right now, trying another model…' : e.status === 408 ? 'Too slow, trying a faster model…' : 'Trying another model…'); await sleep(350); }
       }
     }
     var guard = 0; while (!ctrl.signal.aborted && shown < text.length && guard++ < 240) await sleep(16);
     cancelAnimationFrame(raf);
     clearTimeout(uiT); uiT = 0; S.abort = null;
     am.pending = false;
-    if (thoughtBuf) { am.thought = thoughtBuf; am.thinkSecs = Math.max(1, Math.round((Date.now() - t0) / 1000)); if (thEl) { thEl.open = false; thEl.querySelector('summary').textContent = 'Thought for ' + am.thinkSecs + ' s'; } }
+    if (thoughtBuf && heavyNow()) { am.thought = thoughtBuf; am.thinkSecs = Math.max(1, Math.round(((thEnd || Date.now()) - (thStart || t0)) / 1000)); if (thEl) { thEl.open = false; thEl.querySelector('summary').textContent = 'Thought for ' + am.thinkSecs + ' s'; } }
     if (ctrl.signal.aborted) { am.text = text; }
     else if (lastErr) {
       var msg = lastErr.message || 'Something went wrong.';
